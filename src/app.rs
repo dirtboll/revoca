@@ -1,3 +1,4 @@
+use std::cmp;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,7 @@ pub struct AppContext {
     pub storage: Storage,
     pub deck_manager: DeckManager,
     pub is_all_card: bool,
+    pub num_cards: u32,
 }
 
 // TODO: 
@@ -28,6 +30,9 @@ pub fn study(ctx: &mut AppContext, ui: &mut UI) -> Result<()> {
     let mut filtered_cards = if ctx.is_all_card { cards } 
         else { filter_cards(storage, cards)? };
     shuffle(&mut filtered_cards);
+    if ctx.num_cards != 0 {
+        filtered_cards.splice((ctx.num_cards as usize)..filtered_cards.len(), vec![]);
+    }
 
     for card in filtered_cards {
         let card_id = card.id();
@@ -56,7 +61,9 @@ pub fn exam(ctx: &mut AppContext, ui: &mut UI) -> Result<()> {
     let decks: Vec<&DeckFile> = deck_manager.decks().values().collect();
     let mut cards: Vec<&Card> = decks.iter().map(|d| &d.cards).flatten().collect();
     shuffle(&mut cards);
-
+    if ctx.num_cards != 0 {
+        cards.splice((ctx.num_cards as usize)..cards.len(), vec![]);
+    }
     let mut now_ts = get_now_ts()?;
 
     let mut exam_session = ExamSession::new(

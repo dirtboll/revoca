@@ -41,14 +41,20 @@ enum Commands {
 
         #[arg(help("Whether to study all cards instead of undue + unseen"), default_value = "false", short, long)]
         all: bool,
+
+        #[arg(help("Number of cards to pull from decks, 0 means all"), default_value = "0", short, long)]
+        num_cards: u32,
     },
     #[command(about("Start exam session"), long_about = None)]
     Exam {
         #[arg(help("The root path to load the decks from"), default_value = "./decks")]
         root: PathBuf,
 
-        #[arg(help("The UI to use"), default_value = "println", short, long, default_value = "println")]
+        #[arg(help("The UI to use"), default_value = "println", short, long)]
         ui: UiChoice,
+
+        #[arg(help("Number of cards to pull from decks, 0 means all"), default_value = "0", short, long)]
+        num_cards: u32,
     }
 }
 
@@ -62,7 +68,7 @@ fn main() -> Result<()> {
             validate(root)?;
             println!("Validate success!");
         }
-        Commands::Study { root , ui, all} => {
+        Commands::Study { root , ui, all, num_cards} => {
             let mut storage = Storage::new(&db)
                 .with_context(|| anyhow!("Failed to create storage"))?;
             storage.migrate()
@@ -71,7 +77,8 @@ fn main() -> Result<()> {
             let mut ctx = AppContext{
                 storage: storage,
                 deck_manager: deck_manager,
-                is_all_card: *all
+                is_all_card: *all,
+                num_cards: *num_cards
             };
             match ui {
                 UiChoice::Println => {
@@ -81,7 +88,7 @@ fn main() -> Result<()> {
                 UiChoice::Ratatui => {}
             }
         }
-        Commands::Exam { root, ui } => {
+        Commands::Exam { root, ui , num_cards} => {
             let mut storage = Storage::new(&db)
                 .with_context(|| anyhow!("Failed to create storage"))?;
             storage.migrate()
@@ -91,6 +98,7 @@ fn main() -> Result<()> {
                 storage: storage,
                 deck_manager: deck_manager,
                 is_all_card: true,
+                num_cards: *num_cards
             };
             match ui {
                 UiChoice::Println => {
