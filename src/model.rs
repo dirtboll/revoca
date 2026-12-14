@@ -3,70 +3,96 @@ use std::fs::File;
 use std::path::{Path, absolute};
 use std::str::FromStr;
 
-use anyhow::{Context, Result, Error, anyhow};
+use anyhow::{Context, Error, Result, anyhow};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_yaml;
 use smart_default::SmartDefault;
 use uuid::Uuid;
 
-
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub struct BaseCard {
-    pub id: String,
-    pub prompt: String,
-    pub answer: String,
-
-    #[serde(skip)]
-    pub deck_file: String,
+pub fn format_choices_snapshot(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("- {}", item.replace('\n', "\n  ")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Card {
+    pub id: String,
+    pub prompt: String,
+    #[serde(skip)]
+    pub deck_file: String,
+    #[serde(flatten)]
+    pub kind: CardKind,
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Card {
-    Qa(BaseCard),
-    FillBlank(BaseCard),
-    MultipleChoice {
-        #[serde(flatten)]
-        base: BaseCard,
-        options: Vec<String>,
+pub enum CardKind {
+    Qa {
+        answer: String,
     },
+    FillBlank {
+        answer: String,
+    },
+    MultipleChoice {
+        options: Vec<String>,
+        answer: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserAnswer {
+    Text(String),
+    Choices(Vec<String>),
+}
+
+impl UserAnswer {
+    pub fn to_snapshot_string(&self) -> String {
+        match self {
+            UserAnswer::Text(s) => s.clone(),
+            UserAnswer::Choices(items) => format_choices_snapshot(items),
+        }
+    }
 }
 
 impl Card {
     pub fn id(&self) -> &str {
-        match self {
-            Card::Qa(card) | Card::FillBlank(card) => &card.id,
-            Card::MultipleChoice { base, .. } => &base.id,
-        }
+        &self.id
     }
     pub fn prompt(&self) -> &str {
-        match self {
-            Card::Qa(card) | Card::FillBlank(card) => &card.prompt,
-            Card::MultipleChoice { base, .. } => &base.prompt,
-        }
-    }
-    pub fn answer(&self) -> &str {
-        match self {
-            Card::Qa(card) | Card::FillBlank(card) => &card.answer,
-            Card::MultipleChoice { base, .. } => &base.answer,
-        }
+        &self.prompt
     }
     pub fn deck_path(&self) -> &str {
-        match self {
-            Card::Qa(card) | Card::FillBlank(card) => &card.deck_file,
-            Card::MultipleChoice { base, .. } => &base.deck_file,
+        &self.deck_file
+    }
+    pub fn expected_snapshot_string(&self) -> String {
+        match &self.kind {
+            CardKind::Qa { answer } | CardKind::FillBlank { answer } => answer.clone(),
+            CardKind::MultipleChoice { answer, .. } => format_choices_snapshot(answer),
         }
     }
-    pub fn is_answer_correct(&self, answer: &str) -> bool {
-        answer.trim().eq_ignore_ascii_case(self.answer())
+    pub fn is_answer_correct(&self, response: &UserAnswer) -> bool {
+        match (&self.kind, response) {
+            (CardKind::Qa { answer } | CardKind::FillBlank { answer }, UserAnswer::Text(resp)) => {
+                resp.trim().to_lowercase() == answer.trim().to_lowercase()
+            }
+            (CardKind::MultipleChoice { answer, .. }, UserAnswer::Choices(selected)) => {
+                if answer.is_empty() || selected.len() != answer.len() {
+                    return false;
+                }
+                let selected_set: HashSet<&str> = selected.iter().map(|s| s.trim()).collect();
+                let expected_set: HashSet<&str> = answer.iter().map(|s| s.trim()).collect();
+                selected_set.len() == expected_set.len() && selected_set == expected_set
+            }
+            _ => false,
+        }
     }
     pub fn type_string(&self) -> String {
-        let type_str = match self {
-            Card::Qa(..) => { "Qa" },
-            Card::FillBlank(..) => { "FillBlank" },
-            Card::MultipleChoice {..} => { "MultipleChoice" }
+        let type_str = match self.kind {
+            CardKind::Qa { .. } => "Qa",
+            CardKind::FillBlank { .. } => "FillBlank",
+            CardKind::MultipleChoice { .. } => "MultipleChoice",
         };
         type_str.to_string()
     }
@@ -75,36 +101,47 @@ impl Card {
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct DeckFile {
     pub cards: Vec<Card>,
-    
+
     #[serde(skip)]
     path: String,
 }
 
 impl DeckFile {
     #[cfg(test)]
-    pub fn new<P: AsRef<Path>>(path: P, cards: Vec<Card>) -> Self {
-        let path_buf = path.as_ref().to_path_buf();
-        let path_string = path_buf.into_string().unwrap();
-        DeckFile { cards, path: path_string }
+    pub fn new<P: AsRef<Path>>(path: P, mut cards: Vec<Card>) -> Self {
+        let abs_path = absolute(path.as_ref()).unwrap();
+        let path_string = abs_path.into_string().unwrap();
+        for card in &mut cards {
+            card.deck_file = path_string.clone();
+        }
+        DeckFile {
+            cards,
+            path: path_string,
+        }
     }
     pub fn path(&self) -> &str {
         &self.path
     }
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
-        let abs_path = absolute(path_ref)
-            .with_context(|| anyhow!("Failed to retrieve absolute path of deck '{}'", path_ref.display()))?;
-        let abs_path_str = abs_path.clone().into_string()
-            .map_err(|_| anyhow!("Failed to convert deck '{}' path to string", abs_path.display()))?;
+        let abs_path = absolute(path_ref).with_context(|| {
+            anyhow!(
+                "Failed to retrieve absolute path of deck '{}'",
+                path_ref.display()
+            )
+        })?;
+        let abs_path_str = abs_path.clone().into_string().map_err(|_| {
+            anyhow!(
+                "Failed to convert deck '{}' path to string",
+                abs_path.display()
+            )
+        })?;
         let fd = File::open(&abs_path)
             .with_context(|| anyhow!("Failed to open file '{}'", abs_path.display()))?;
         let mut deck: Self = serde_yaml::from_reader(fd)
             .with_context(|| anyhow!("Failed to parse YAML file '{}'", abs_path.display()))?;
         for card in &mut deck.cards {
-            match card {
-                Card::Qa(base) | Card::FillBlank(base) => { base.deck_file = abs_path_str.clone()}
-                Card::MultipleChoice { base, .. } => { base.deck_file = abs_path_str.clone()}
-            }
+            card.deck_file = abs_path_str.clone();
         }
         deck.path = abs_path_str;
         Ok(deck)
@@ -331,18 +368,26 @@ pub struct ExamAnswer {
 }
 
 impl ExamAnswer {
-    pub fn new(exam_session: &ExamSession, position: i64, card: &Card, answer: &str, is_correct: bool, answered_at: i64) -> ExamAnswer {
-        ExamAnswer { 
-            id: Uuid::now_v7().to_string(), 
-            exam_session_id: exam_session.id.to_string(), 
+    pub fn new(
+        exam_session: &ExamSession,
+        position: i64,
+        card: &Card,
+        answer: &UserAnswer,
+        is_correct: bool,
+        answered_at: i64,
+    ) -> ExamAnswer {
+        ExamAnswer {
+            id: Uuid::now_v7().to_string(),
+            exam_session_id: exam_session.id.to_string(),
             position,
-            deck_path: card.deck_path().to_string(), 
+            deck_path: card.deck_path().to_string(),
             card_id: card.id().to_string(),
-            card_type: card.type_string(), 
-            prompt: card.prompt().to_string(), 
-            typed_response: answer.to_string(), 
-            expected_answer: card.answer().to_string(), 
-            is_correct, answered_at
+            card_type: card.type_string(),
+            prompt: card.prompt().to_string(),
+            typed_response: answer.to_snapshot_string(),
+            expected_answer: card.expected_snapshot_string(),
+            is_correct,
+            answered_at,
         }
     }
     pub fn id(&self) -> &str {
@@ -350,13 +395,147 @@ impl ExamAnswer {
     }
 }
 
-/**
- * TODO: Add unit tests for
- * - Card implementations
- * - YAML parsing
- * - undefined attributes
- */
 #[cfg(test)]
 mod tests {
+    use super::*;
 
+    fn qa_card(answer: &str) -> Card {
+        Card {
+            id: "qa-1".to_string(),
+            prompt: "Prompt?".to_string(),
+            deck_file: "deck.yaml".to_string(),
+            kind: CardKind::Qa {
+                answer: answer.to_string(),
+            },
+        }
+    }
+
+    fn mc_card(options: &[&str], answer: &[&str]) -> Card {
+        Card {
+            id: "mc-1".to_string(),
+            prompt: "Choose:".to_string(),
+            deck_file: "deck.yaml".to_string(),
+            kind: CardKind::MultipleChoice {
+                options: options.iter().map(|s| s.to_string()).collect(),
+                answer: answer.iter().map(|s| s.to_string()).collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn test_yaml_roundtrip_all_card_kinds() {
+        let yaml = r#"
+cards:
+  - id: q1
+    type: qa
+    prompt: What keyword creates an immutable binding?
+    answer: let
+  - id: fb1
+    type: fill_blank
+    prompt: Each value in Rust has an _____.
+    answer: owner
+  - id: mc-single
+    type: multiple_choice
+    prompt: How many owners can a value have?
+    options:
+      - Zero
+      - One
+      - Unlimited
+    answer:
+      - One
+  - id: mc-multi
+    type: multiple_choice
+    prompt: Which are control plane components?
+    options:
+      - kube-scheduler
+      - etcd
+      - kubelet
+      - kube-apiserver
+    answer:
+      - kube-scheduler
+      - etcd
+      - kube-apiserver
+"#;
+        let parsed: DeckFile = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(parsed.cards.len(), 4);
+
+        let serialized = serde_yaml::to_string(&parsed).unwrap();
+        let roundtripped: DeckFile = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, roundtripped);
+    }
+
+    #[test]
+    fn test_yaml_rejects_mismatched_answer_shapes() {
+        let scalar_mc = r#"
+cards:
+  - id: mc1
+    type: multiple_choice
+    prompt: Pick one
+    options: [A, B]
+    answer: A
+"#;
+        assert!(serde_yaml::from_str::<DeckFile>(scalar_mc).is_err());
+
+        let sequence_qa = r#"
+cards:
+  - id: q1
+    type: qa
+    prompt: Question?
+    answer: [a, b]
+"#;
+        assert!(serde_yaml::from_str::<DeckFile>(sequence_qa).is_err());
+    }
+
+    #[test]
+    fn test_qa_unicode_case_insensitive_matching() {
+        let card = qa_card("Straße");
+        assert!(card.is_answer_correct(&UserAnswer::Text("  straße  ".to_string())));
+        assert!(!card.is_answer_correct(&UserAnswer::Text("strasse".to_string())));
+        assert!(!card.is_answer_correct(&UserAnswer::Choices(vec!["Straße".to_string()])));
+    }
+
+    #[test]
+    fn test_multiple_choice_set_matching() {
+        let multi = mc_card(
+            &["kube-scheduler", "etcd", "kubelet", "kube-apiserver"],
+            &["kube-scheduler", "etcd", "kube-apiserver"],
+        );
+
+        assert!(multi.is_answer_correct(&UserAnswer::Choices(vec![
+            "kube-apiserver".to_string(),
+            "kube-scheduler".to_string(),
+            "etcd".to_string(),
+        ])));
+        assert!(!multi.is_answer_correct(&UserAnswer::Choices(vec![
+            "kube-scheduler".to_string(),
+            "etcd".to_string(),
+        ])));
+        assert!(!multi.is_answer_correct(&UserAnswer::Choices(vec![
+            "kube-scheduler".to_string(),
+            "etcd".to_string(),
+            "kube-apiserver".to_string(),
+            "kubelet".to_string(),
+        ])));
+        assert!(!multi.is_answer_correct(&UserAnswer::Choices(vec![
+            "kube-scheduler".to_string(),
+            "etcd".to_string(),
+            "etcd".to_string(),
+        ])));
+
+        let case_sensitive = mc_card(&["-v", "-V"], &["-V"]);
+        assert!(case_sensitive.is_answer_correct(&UserAnswer::Choices(vec!["-V".to_string()])));
+        assert!(!case_sensitive.is_answer_correct(&UserAnswer::Choices(vec!["-v".to_string()])));
+    }
+
+    #[test]
+    fn test_choices_snapshot_formatting() {
+        let card = mc_card(&["Line 1\nLine 2", "Other", "Third"], &["Line 1\nLine 2", "Other"]);
+        let session = ExamSession::new("decks", 100, 200, 1, 1);
+        let answer = UserAnswer::Choices(vec!["Line 1\nLine 2".to_string(), "Other".to_string()]);
+        let exam_answer = ExamAnswer::new(&session, 0, &card, &answer, true, 150);
+
+        let expected = "- Line 1\n  Line 2\n- Other";
+        assert_eq!(exam_answer.typed_response, expected);
+        assert_eq!(exam_answer.expected_answer, expected);
+    }
 }

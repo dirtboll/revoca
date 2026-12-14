@@ -73,16 +73,33 @@ options:
   - Zero
   - One
   - Unlimited
-answer: One
+answer:
+  - One
 ```
 
-Provide at least two unique, nonempty options. Set `answer` to the full correct option string, not its position. The answer must exactly equal one option, including capitalization, punctuation, and surrounding whitespace.
+Multiple correct answers use the same `multiple_choice` type with multiple entries in `answer`:
 
-Use only one correct option. Do not author multiple-select questions.
+```yaml
+id: control-plane-components
+type: multiple_choice
+prompt: Which are control plane components? (Choose three.)
+options:
+  - kube-scheduler
+  - etcd
+  - kubelet
+  - kube-apiserver
+  - kube-proxy
+answer:
+  - kube-scheduler
+  - etcd
+  - kube-apiserver
+```
+
+Provide at least two unique, nonempty options. Set `answer` to a YAML sequence of one or more full correct option strings, not option positions. Every answer entry must be unique within `answer` and must exactly equal one option, including capitalization, punctuation, and surrounding whitespace.
 
 ## Complete Example
 
-This is one valid file with all three card types:
+This is one valid file with all card shapes:
 
 ```yaml
 cards:
@@ -103,7 +120,22 @@ cards:
       - Zero
       - One
       - Unlimited
-    answer: One
+    answer:
+      - One
+
+  - id: control-plane-components
+    type: multiple_choice
+    prompt: Which are control plane components? (Choose three.)
+    options:
+      - kube-scheduler
+      - etcd
+      - kubelet
+      - kube-apiserver
+      - kube-proxy
+    answer:
+      - kube-scheduler
+      - etcd
+      - kube-apiserver
 ```
 
 ## Validation Constraints
@@ -114,11 +146,12 @@ Before delivering a new or edited deck, check all of these rules:
 - The top level is an object containing a `cards` sequence.
 - Every card has a supported `type`: `qa`, `fill_blank`, or `multiple_choice`.
 - Every required field is present.
-- `id`, `prompt`, and `answer` are strings and are nonempty after surrounding whitespace is trimmed.
+- `id` and `prompt` are strings and are nonempty after surrounding whitespace is trimmed.
+- For `qa` and `fill_blank`, `answer` is a string and is nonempty after surrounding whitespace is trimmed.
 - No id is duplicated within the same file.
 - Multiple choice has at least two options.
 - Every option is a string, nonempty after trimming, and unique by exact string comparison.
-- A multiple choice answer exactly equals one option.
+- Multiple choice `answer` is a sequence of at least one string; every entry is nonempty after trimming, unique within `answer`, and exactly equals one option.
 
 The app fails loading when it finds an invalid deck. It does not silently skip malformed files. Include enough context in your own editing checks to find the file and card quickly.
 
@@ -151,32 +184,31 @@ Write cards so one short response is clearly expected:
 - Avoid decorative leading or trailing whitespace in answers and options.
 - Use capitalization naturally, but do not rely on capitalization to distinguish two acceptable answers because typed matching ignores case.
 
-For multiple choice, normal study lets the user select an option. Exams require typing the full correct option text. Keep options distinct, concise, and unambiguous when read as typed answers.
+For multiple choice, both normal study and exams display numbered options and accept one or more option numbers (such as `2`, `1, 3, 4`, or `1 3 4`). Matching is all-or-nothing and order-independent: the selected set of options must equal the expected `answer` set exactly. When multiple answers are expected, make it clear in the prompt (for example, `(Choose two.)` or `(Select all that apply.)`).
 
 ## Normal Study and Exam Design
 
 Normal study is for learning:
 
-- Q&A and fill blank support direct reveal or a typed attempt.
-- Multiple choice presents options for one selection.
+- Q&A and fill blank support a typed attempt.
+- Multiple choice presents numbered options for single or multiple selection.
 - Typed match status and option correctness are informational.
 - After reveal, the user always chooses Again, Hard, Good, or Easy.
 - Study grades update the scheduler.
 
-Exams are for typed assessment:
+Exams are for assessment:
 
-- Every card type requires a typed response, including multiple choice.
-- Multiple choice options may be visible for reference, but the user types the full answer rather than selecting a number.
-- There is no early reveal, recall grade, or correctness feedback during the exam.
-- The app scores exact normalized matches and reports a final percentage.
+- Q&A and fill blank require a typed response; multiple choice uses numbered option selection.
+- Multiple choice cards are scored all-or-nothing by exact set equality against `answer`.
+- The app records answer snapshots and reports a final percentage.
 - Exams do not read or change study schedules.
 
-Design each prompt so it works in a typed exam as well as normal study. A card that depends on vague prose answers may be frustrating even when its content is accurate.
+Design each prompt so it works in an exam as well as normal study. A card that depends on vague prose answers may be frustrating even when its content is accurate.
 
 ## Editing Checklist
 
 - Preserve the file's hierarchy, existing stable ids, and top-level `cards` object.
-- Keep content accurate, concise, and limited to one correct expected answer.
+- Keep content accurate, concise, and unambiguous (one expected string for `qa`/`fill_blank`, or an unambiguous option set for `multiple_choice`).
 - Check YAML quoting when text contains colons, leading special characters, or other YAML-sensitive content.
 - Keep fill blank prompt blanks visibly marked.
 - Keep scheduling, grades, scores, and exam history out of YAML.

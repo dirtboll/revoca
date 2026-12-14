@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{metadata};
 use std::path::{Path, PathBuf};
 
-use crate::model::{Card, DeckFile, DeckManager};
+use crate::model::{CardKind, DeckFile, DeckManager};
 
 pub fn validate<P: AsRef<Path>>(root: P) -> Result<()> {
     let root_ref = root.as_ref();
@@ -102,31 +102,47 @@ fn validate_deck(deck: &DeckFile) -> Result<()> {
         if card.prompt().trim().is_empty() {
             return Err(anyhow!("Card '{}' has empty prompt", id));
         }
-        let answer = card.answer().trim();
-        if answer.is_empty() {
-            return Err(anyhow!("Card '{}' has empty answer", id));
-        }
-        if card_set.contains(id) {
+        if !card_set.insert(id) {
             return Err(anyhow!("Duplicate card found with id '{}'", id));
         }
-        card_set.insert(id);
-        if let Card::MultipleChoice { options, .. } = card {
-            let options_set: HashSet<&str> = options
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if options_set.len() < 2 {
-                return Err(anyhow!(
-                    "Card '{}' has less than two exact-unique trimmed-nonempty options",
-                    id
-                ));
+        match &card.kind {
+            CardKind::Qa { answer } | CardKind::FillBlank { answer } => {
+                if answer.trim().is_empty() {
+                    return Err(anyhow!("Card '{}' has empty answer", id));
+                }
             }
-            if !options_set.contains(answer) {
-                return Err(anyhow!(
-                    "Card '{}' has answer that does not equal to exactly one option",
-                    id
-                ));
+            CardKind::MultipleChoice { options, answer } => {
+                if options.len() < 2 {
+                    return Err(anyhow!("Card '{}' has less than two options", id));
+                }
+                let mut options_set: HashSet<&str> = HashSet::new();
+                for opt in options {
+                    if opt.trim().is_empty() {
+                        return Err(anyhow!("Card '{}' has empty option", id));
+                    }
+                    if !options_set.insert(opt.as_str()) {
+                        return Err(anyhow!("Card '{}' has duplicate option '{}'", id, opt));
+                    }
+                }
+                if answer.is_empty() {
+                    return Err(anyhow!("Card '{}' has empty answer", id));
+                }
+                let mut answer_set: HashSet<&str> = HashSet::new();
+                for ans in answer {
+                    if ans.trim().is_empty() {
+                        return Err(anyhow!("Card '{}' has empty answer", id));
+                    }
+                    if !answer_set.insert(ans.as_str()) {
+                        return Err(anyhow!("Card '{}' has duplicate answer '{}'", id, ans));
+                    }
+                    if !options_set.contains(ans.as_str()) {
+                        return Err(anyhow!(
+                            "Card '{}' has answer '{}' that does not match any option",
+                            id,
+                            ans
+                        ));
+                    }
+                }
             }
         }
     }
@@ -137,7 +153,7 @@ fn validate_deck(deck: &DeckFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::BaseCard;
+    use crate::model::Card;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -155,39 +171,61 @@ mod tests {
     fn test_valid_deck() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
+            temp_file.path(),
             vec![
-                Card::Qa(BaseCard {
+                Card {
                     id: String::from("immutable-binding-keyword"),
                     prompt: String::from(
                         "What keyword creates a binding that is immutable by default?",
                     ),
-                    answer: String::from("let"),
-                    deck_file: "./deck.yaml".to_string(),
-                }),
-                Card::FillBlank(BaseCard {
+                    deck_file: String::new(),
+                    kind: CardKind::Qa {
+                        answer: String::from("let"),
+                    },
+                },
+                Card {
                     id: String::from("owner-blank"),
                     prompt: String::from("Each value in Rust has an _____."),
-                    answer: String::from("owner"),
-                    deck_file: "./deck.yaml".to_string(),
-                }),
-                Card::MultipleChoice {
-                    base: BaseCard {
-                        id: String::from("valid-owner-count"),
-                        prompt: String::from(
-                            "How many owners can a value have at one time under the basic ownership rule?",
-                        ),
-                        answer: String::from("One"),
-                        deck_file: "./deck.yaml".to_string(),
+                    deck_file: String::new(),
+                    kind: CardKind::FillBlank {
+                        answer: String::from("owner"),
                     },
-                    options: vec![
-                        String::from("Zero"),
-                        String::from("One"),
-                        String::from("unlimited"),
-                    ],
+                },
+                Card {
+                    id: String::from("valid-owner-count"),
+                    prompt: String::from(
+                        "How many owners can a value have at one time under the basic ownership rule?",
+                    ),
+                    deck_file: String::new(),
+                    kind: CardKind::MultipleChoice {
+                        options: vec![
+                            String::from("Zero"),
+                            String::from("One"),
+                            String::from("unlimited"),
+                        ],
+                        answer: vec![String::from("One")],
+                    },
+                },
+                Card {
+                    id: String::from("control-plane-components"),
+                    prompt: String::from("Which are control plane components?"),
+                    deck_file: String::new(),
+                    kind: CardKind::MultipleChoice {
+                        options: vec![
+                            String::from("kube-scheduler"),
+                            String::from("etcd"),
+                            String::from("kubelet"),
+                            String::from("kube-apiserver"),
+                        ],
+                        answer: vec![
+                            String::from("kube-scheduler"),
+                            String::from("etcd"),
+                            String::from("kube-apiserver"),
+                        ],
+                    },
                 },
             ],
-            );
+        );
         let deck_read = write_and_load(&deck, &temp_file).unwrap();
         assert_eq!(deck, deck_read);
     }
@@ -195,10 +233,7 @@ mod tests {
     #[test]
     fn test_empty_deck() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
-        let deck = DeckFile::new( 
-            temp_file.path().to_path_buf(),
-            vec![] 
-        );
+        let deck = DeckFile::new(temp_file.path(), vec![]);
         let deck_read = write_and_load(&deck, &temp_file).unwrap();
         assert_eq!(deck, deck_read);
     }
@@ -208,18 +243,19 @@ mod tests {
     fn test_empty_id() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
-            vec![Card::Qa(BaseCard {
+            temp_file.path(),
+            vec![Card {
                 id: String::from("   "),
                 prompt: String::from(
                     "What keyword creates a binding that is immutable by default?",
                 ),
-                answer: String::from("let"),
-                deck_file: "./deck.yaml".to_string(),
-            })],
+                deck_file: String::new(),
+                kind: CardKind::Qa {
+                    answer: String::from("let"),
+                },
+            }],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
     }
 
     #[test]
@@ -227,16 +263,17 @@ mod tests {
     fn test_empty_prompt() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
-            vec![Card::Qa(BaseCard {
+            temp_file.path(),
+            vec![Card {
                 id: String::from("immutable-binding-keyword"),
                 prompt: String::from("    "),
-                answer: String::from("let"),
-                deck_file: "./deck.yaml".to_string(),
-            })],
+                deck_file: String::new(),
+                kind: CardKind::Qa {
+                    answer: String::from("let"),
+                },
+            }],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
     }
 
     #[test]
@@ -244,18 +281,19 @@ mod tests {
     fn test_empty_answer() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
-            vec![Card::Qa(BaseCard {
+            temp_file.path(),
+            vec![Card {
                 id: String::from("immutable-binding-keyword"),
                 prompt: String::from(
                     "What keyword creates a binding that is immutable by default?",
                 ),
-                answer: String::from("    "),
-                deck_file: "./deck.yaml".to_string(),
-            })],
+                deck_file: String::new(),
+                kind: CardKind::Qa {
+                    answer: String::from("    "),
+                },
+            }],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
     }
 
     #[test]
@@ -263,83 +301,173 @@ mod tests {
     fn test_duplicate_card() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
+            temp_file.path(),
             vec![
-                Card::Qa(BaseCard {
+                Card {
                     id: String::from("immutable-binding-keyword"),
                     prompt: String::from(
                         "What keyword creates a binding that is immutable by default?",
                     ),
-                    answer: String::from("let"),
-                    deck_file: "./deck.yaml".to_string(),
-                }),
-                Card::Qa(BaseCard {
+                    deck_file: String::new(),
+                    kind: CardKind::Qa {
+                        answer: String::from("let"),
+                    },
+                },
+                Card {
                     id: String::from("immutable-binding-keyword"),
                     prompt: String::from(
                         "What keyword creates a binding that is immutable by default?",
                     ),
-                    answer: String::from("let"),
-                    deck_file: "./deck.yaml".to_string(),
-                }),
+                    deck_file: String::new(),
+                    kind: CardKind::Qa {
+                        answer: String::from("let"),
+                    },
+                },
             ],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
     }
 
     #[test]
-    #[should_panic(
-        expected = "Card 'valid-owner-count' has less than two exact-unique trimmed-nonempty options"
-    )]
-    fn test_more_than_two_options() {
+    #[should_panic(expected = "Card 'valid-owner-count' has less than two options")]
+    fn test_fewer_than_two_options() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
-            vec![Card::MultipleChoice {
-                base: BaseCard {
-                    id: String::from("valid-owner-count"),
-                    prompt: String::from(
-                        "How many owners can a value have at one time under the basic ownership rule?",
-                    ),
-                    answer: String::from("One"),
-                    deck_file: "./deck.yaml".to_string(),
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from(
+                    "How many owners can a value have at one time under the basic ownership rule?",
+                ),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("One")],
+                    answer: vec![String::from("One")],
                 },
-                options: vec![
-                    String::from("Zero"),
-                    String::from("   "),
-                    String::from("Zero"),
-                ],
             }],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Card 'valid-owner-count' has empty option")]
+    fn test_empty_option() {
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let deck = DeckFile::new(
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from("Prompt?"),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("One"), String::from("   ")],
+                    answer: vec![String::from("One")],
+                },
+            }],
+        );
+        write_and_load(&deck, &temp_file).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Card 'valid-owner-count' has duplicate option 'Zero'")]
+    fn test_duplicate_option() {
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let deck = DeckFile::new(
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from("Prompt?"),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("Zero"), String::from("Zero")],
+                    answer: vec![String::from("Zero")],
+                },
+            }],
+        );
+        write_and_load(&deck, &temp_file).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Card 'valid-owner-count' has empty answer")]
+    fn test_mc_empty_answer_list() {
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let deck = DeckFile::new(
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from("Prompt?"),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("Zero"), String::from("One")],
+                    answer: vec![],
+                },
+            }],
+        );
+        write_and_load(&deck, &temp_file).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Card 'valid-owner-count' has empty answer")]
+    fn test_mc_whitespace_answer_entry() {
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let deck = DeckFile::new(
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from("Prompt?"),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("Zero"), String::from("One")],
+                    answer: vec![String::from("One"), String::from("   ")],
+                },
+            }],
+        );
+        write_and_load(&deck, &temp_file).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Card 'valid-owner-count' has duplicate answer 'One'")]
+    fn test_mc_duplicate_answer_entry() {
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let deck = DeckFile::new(
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from("Prompt?"),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![String::from("Zero"), String::from("One")],
+                    answer: vec![String::from("One"), String::from("One")],
+                },
+            }],
+        );
+        write_and_load(&deck, &temp_file).unwrap();
     }
 
     #[test]
     #[should_panic(
-        expected = "Card 'valid-owner-count' has answer that does not equal to exactly one option"
+        expected = "Card 'valid-owner-count' has answer 'Two' that does not match any option"
     )]
     fn test_answer_not_in_options() {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let deck = DeckFile::new(
-            temp_file.path().to_path_buf(),
-            vec![Card::MultipleChoice {
-                base: BaseCard {
-                    id: String::from("valid-owner-count"),
-                    prompt: String::from(
-                        "How many owners can a value have at one time under the basic ownership rule?",
-                    ),
-                    answer: String::from("Two"),
-                    deck_file: "./deck.yaml".to_string(),
+            temp_file.path(),
+            vec![Card {
+                id: String::from("valid-owner-count"),
+                prompt: String::from(
+                    "How many owners can a value have at one time under the basic ownership rule?",
+                ),
+                deck_file: String::new(),
+                kind: CardKind::MultipleChoice {
+                    options: vec![
+                        String::from("Zero"),
+                        String::from("One"),
+                        String::from("unlimited"),
+                    ],
+                    answer: vec![String::from("One"), String::from("Two")],
                 },
-                options: vec![
-                    String::from("Zero"),
-                    String::from("One"),
-                    String::from("unlimited"),
-                ],
             }],
         );
-        let deck_read = write_and_load(&deck, &temp_file).unwrap();
-        assert_eq!(deck, deck_read);
+        write_and_load(&deck, &temp_file).unwrap();
     }
 }
